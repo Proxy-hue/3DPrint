@@ -1,33 +1,32 @@
-# Blueprint тестового стенда 3DPrint на Render (бесплатные тарифы).
-# Render: New > Blueprint > выбрать репозиторий и ветку develop.
-# Устройство: статический сайт (SPA) проксирует /api, /admin, /static и /health в сервис
-# 3dprint-api, поэтому для браузера всё находится на одном адресе (сессии и CSRF работают).
-# Если имя 3dprint-api занято, Render добавит к адресу суффикс: поправьте destination в routes.
+# Blueprint тестового стенда 3DPrint на Render (Nginx Gateway Architecture)
+# Устройство: Nginx Gateway раздает SPA и проксирует /api, /admin, /static и /health 
+# в сервис 3dprint-api. Для браузера всё находится на одном адресе, поэтому CSRF и куки работают.
 
 databases:
   - name: 3dprint-db
-    plan: free # бесплатная база живёт 30 дней, потом нужно пересоздать или перейти на платный план
+    plan: free 
     region: frankfurt
     databaseName: app
     user: app
-    ipAllowList: [] # только внутренняя сеть Render
+    ipAllowList: []
 
 services:
   - type: keyvalue
     name: 3dprint-cache
-    plan: free # данные хранятся в памяти и пропадают при перезапуске
+    plan: free 
     region: frankfurt
     ipAllowList: []
 
+  # --- BACKEND ---
   - type: web
     name: 3dprint-api
     runtime: docker
-    plan: free # засыпает через ~15 минут без запросов, первый запрос после сна медленный
-    region: frankfurt # должен совпадать с регионом базы
-    branch: develop
+    plan: free
+    region: frankfurt 
+    branch: feature/render-settings # Укажите вашу ветку
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
-    dockerCommand: sh /app/docker/entrypoint.sh # миграции, статика, справочники, администратор, gunicorn
+    dockerCommand: sh /app/docker/entrypoint.sh 
     healthCheckPath: /health
     autoDeployTrigger: commit
     buildFilter:
@@ -41,11 +40,11 @@ services:
       - key: ALLOWED_HOSTS
         value: .onrender.com
       - key: CSRF_TRUSTED_ORIGINS
-        value: https://*.onrender.com # после запуска можно сузить до адреса статического сайта
+        value: https://*.onrender.com # Можно сузить до адреса гейтвея после создания
       - key: SECURE_HSTS_SECONDS
         value: "0"
       - key: SERVE_STATIC
-        value: "True" # статику админки отдаёт Django (нужна правка config/urls.py, см. RENDER.md)
+        value: "True"
       # База данных
       - key: POSTGRES_HOST
         fromDatabase: { name: 3dprint-db, property: host }
@@ -57,72 +56,48 @@ services:
         fromDatabase: { name: 3dprint-db, property: user }
       - key: POSTGRES_PASSWORD
         fromDatabase: { name: 3dprint-db, property: password }
-      # Redis (на бесплатном тарифе нет фонового worker, поэтому задачи идут синхронно)
+      # Redis
       - key: REDIS_HOST
         fromService: { type: keyvalue, name: 3dprint-cache, property: host }
       - key: REDIS_PORT
         fromService: { type: keyvalue, name: 3dprint-cache, property: port }
       - key: TASKS_SYNC
         value: "True"
-      # Почта: исходящие SMTP-порты на бесплатном тарифе закрыты, письма уходят в лог
+      # Почта
       - key: EMAIL_BACKEND
         value: django.core.mail.backends.console.EmailBackend
       - key: PAY_STUB_ENABLED
         value: "True"
-      # Ресурсы бесплатного экземпляра небольшие
+      # Gunicorn
       - key: GUNICORN_WORKERS
         value: "1"
       - key: GUNICORN_THREADS
         value: "4"
       - key: GUNICORN_TIMEOUT
         value: "120"
-      # Первый запуск и самовосстановление: справочники и администратор создаются при старте
+      # Инициализация
       - key: LOAD_INITIAL_CATALOG
         value: "true"
       - key: DJANGO_SUPERUSER_EMAIL
-        sync: false # Render спросит значение при создании Blueprint
+        sync: false 
       - key: DJANGO_SUPERUSER_PASSWORD
         sync: false
-      # Файлы моделей на бесплатном тарифе не сохраняются между перезапусками.
-      # Для постоянного хранения подключите S3-совместимое хранилище (значения задайте в панели Render):
-      # USE_S3_STORAGE=true, AWS_S3_ENDPOINT_URL, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
-      # MINIO_BUCKET_NAME, AWS_S3_REGION_NAME
 
+  # --- FRONTEND + NGINX GATEWAY ---
   - type: web
-    name: 3dprint-web
-    runtime: static
-    branch: develop
-    rootDir: frontend
-    buildCommand: npm ci && npm run build
-    staticPublishPath: dist
+    name: 3dprint-gateway # Новое имя сервиса
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: feature/render-settings
+    # Указываем путь к новому Dockerfile, который мы обсуждали
+    dockerfilePath: ./Dockerfile.gateway 
+    # Контекст сборки — корень репозитория, так как Nginx нужен доступ и к frontend/, и к nginx/
+    dockerContext: . 
     autoDeployTrigger: commit
     envVars:
       - key: NODE_VERSION
         value: "22"
-    routes:
-      # Порядок важен: сначала прокси в API, затем запасной маршрут SPA
-      - type: rewrite
-        source: /api/*
-        destination: https://3dprint-api-gy2h.onrender.com/api/*
-      - type: rewrite
-        source: /admin/*
-        destination: https://3dprint-api-gy2h.onrender.com/admin/*
-      - type: rewrite
-        source: /static/*
-        destination: https://3dprint-api-gy2h.onrender.com/static/*
-      - type: rewrite
-        source: /health
-        destination: https://3dprint-api-gy2h.onrender.com/health
-      - type: rewrite
-        source: /*
-        destination: /index.html
-    headers:
-      - path: /*
-        name: X-Content-Type-Options
-        value: nosniff
-      - path: /*
-        name: X-Frame-Options
-        value: DENY
-      - path: /*
-        name: Referrer-Policy
-        value: strict-origin-when-cross-origin
+      # КРИТИЧЕСКИ ВАЖНО: передаем относительный путь, чтобы фронтенд стучался в Nginx, а не напрямую в API
+      - key: VITE_API_URL
+        value: /api
